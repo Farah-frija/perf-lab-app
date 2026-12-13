@@ -1,0 +1,80 @@
+name: build-and-deploy
+
+on:
+  push:
+    branches: [main]
+    paths: ["services/**"]      # README / k6 / report edits never trigger a build
+  workflow_dispatch: {}          # manual button: builds BOTH services
+
+env:
+  REGISTRY: ghcr.io/farah-frija  # GHCR names must be lowercase
+
+jobs:
+  # 1. Which services changed in this push?
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      services: ${{ steps.pick.outputs.services }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            order-api:      ["services/order-api/**"]
+            pricing-engine: ["services/pricing-engine/**"]
+      - id: pick
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo 'services=["order-api","pricing-engine"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'services=${{ steps.filter.outputs.changes }}' >> "$GITHUB_OUTPUT"
+          fi
+
+  # 2. Build + push one image per changed service, tagged with the commit SHA
+  build:
+    needs: changes
+    if: needs.changes.outputs.services != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write            # lets GITHUB_TOKEN push to GHCR
+    strategy:
+      matrix:
+        service: ${{ fromJSON(needs.changes.outputs.services) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: services/${{ matrix.service }}
+          push: true
+          tags: ${{ env.REGISTRY }}/${{ matrix.service }}:${{ github.sha }}
+
+  # 3. One commit in perf-lab-gitops with the new tags -> Argo CD deploys it
+  update-gitops:
+    needs: [changes, build]
+    runs-on: ubuntu-latest
+    concurrency: gitops-update   # two pushes in a row update the gitops repo one after the other
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Farah-frija/perf-lab-gitops
+          token: ${{ secrets.GITOPS_TOKEN }}
+      - name: Set new image tags
+        working-directory: k8s/app
+        run: |
+          for s in $(echo '${{ needs.changes.outputs.services }}' | jq -r '.[]'); do
+            kustomize edit set image "$s=${REGISTRY}/$s:${GITHUB_SHA}"
+          done
+      - name: Commit and push
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "deploy: ${{ join(fromJSON(needs.changes.outputs.services), ', ') }} @ ${GITHUB_SHA::7}" \
+                     -m "Built from https://github.com/${{ github.repository }}/commit/${GITHUB_SHA}"
+          git push
