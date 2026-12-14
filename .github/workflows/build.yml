@@ -9,6 +9,10 @@ on:
 env:
   REGISTRY: ghcr.io/farah-frija  # GHCR names must be lowercase
 
+# No concurrency group on purpose: a group keeps only ONE waiting run and
+# cancels it when a newer one arrives, which can drop a service's new tag.
+# Runs overlap freely; the update step below makes that safe.
+
 jobs:
   # 1. Which services changed in this push?
   changes:
@@ -31,8 +35,8 @@ jobs:
             echo 'services=${{ steps.filter.outputs.changes }}' >> "$GITHUB_OUTPUT"
           fi
 
-  # 2. Build + push one image per changed service, tagged with the commit SHA
-  build:
+  # 2. One job per changed service: build + push the image, then write its tag
+  build-and-update:
     needs: changes
     if: needs.changes.outputs.services != '[]'
     runs-on: ubuntu-latest
@@ -40,41 +44,69 @@ jobs:
       contents: read
       packages: write            # lets GITHUB_TOKEN push to GHCR
     strategy:
+      fail-fast: false           # a failed pricing-engine build must not cancel order-api
       matrix:
         service: ${{ fromJSON(needs.changes.outputs.services) }}
+    env:
+      SVC: ${{ matrix.service }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0         # full history, needed for the "newer commit wins" check
+
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
       - uses: docker/build-push-action@v6
         with:
           context: services/${{ matrix.service }}
           push: true
           tags: ${{ env.REGISTRY }}/${{ matrix.service }}:${{ github.sha }}
 
-  # 3. One commit in perf-lab-gitops with the new tags -> Argo CD deploys it
-  update-gitops:
-    needs: [changes, build]
-    runs-on: ubuntu-latest
-    concurrency: gitops-update   # two pushes in a row update the gitops repo one after the other
-    steps:
       - uses: actions/checkout@v4
         with:
           repository: Farah-frija/perf-lab-gitops
           token: ${{ secrets.GITOPS_TOKEN }}
-      - name: Set new image tags
-        working-directory: k8s/app
+          path: gitops
+
+      - name: Write the new tag to perf-lab-gitops (newer commit wins, retry if refused)
+        working-directory: gitops
         run: |
-          for s in $(echo '${{ needs.changes.outputs.services }}' | jq -r '.[]'); do
-            kustomize edit set image "$s=${REGISTRY}/$s:${GITHUB_SHA}"
-          done
-      - name: Commit and push
-        run: |
+          set -euo pipefail
+          IMAGE="$REGISTRY/$SVC:$GITHUB_SHA"
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "deploy: ${{ join(fromJSON(needs.changes.outputs.services), ', ') }} @ ${GITHUB_SHA::7}" \
-                     -m "Built from https://github.com/${{ github.repository }}/commit/${GITHUB_SHA}"
-          git push
+
+          for try in 1 2 3 4 5; do
+            # Rule 1: newer commit wins. Did a later commit on main touch this service?
+            git -C "$GITHUB_WORKSPACE" fetch --quiet origin main
+            newer=$(git -C "$GITHUB_WORKSPACE" log --format=%h "$GITHUB_SHA..origin/main" -- "services/$SVC")
+            if [ -n "$newer" ]; then
+              echo "Skip: newer commit(s) for $SVC ($newer). Their run deploys."
+              exit 0
+            fi
+
+            # Start from the freshest gitops state, so there is never a merge conflict
+            git fetch --quiet origin main
+            git reset --quiet --hard origin/main
+            (cd k8s/app && kustomize edit set image "$SVC=$IMAGE")
+            if git diff --quiet; then
+              echo "Tag already set to $IMAGE"
+              exit 0
+            fi
+            git commit --quiet -am "deploy: $SVC @ ${GITHUB_SHA::7}" \
+                       -m "Built from https://github.com/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+
+            # Rule 2: Git refuses a push built on an old copy -> start over
+            if git push --quiet origin HEAD:main; then
+              echo "Deployed $IMAGE"
+              exit 0
+            fi
+            echo "Push refused (another run pushed first). Try $try/5 failed, starting over."
+            sleep $((try * 2))
+          done
+          echo "Gave up after 5 tries"
+          exit 1
