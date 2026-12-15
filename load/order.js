@@ -32,8 +32,12 @@ export const options = {
       duration: DURATION,
       // VUs busy at once = rate x answer time (Little's law).
       // 50/s x 0.03 s = 1.5 normally; 50/s x 0.6 s = 30 if the server slows down.
-      preAllocatedVUs: 20,
-      maxVUs: 200,
+      // All VUs are created before the test (init phase), none during it:
+      // creating a VU mid-test takes time, and requests due meanwhile are
+      // dropped. The baseline had 29 drops that way (peak 48 VUs in use).
+      // With pre = max, a drop now means all 100 were busy: the server is too slow.
+      preAllocatedVUs: 100,
+      maxVUs: 100,
     },
   },
   // Every k6 metric is tagged with the run name, to tell runs apart afterwards.
@@ -67,7 +71,7 @@ export function handleSummary(data) {
     '',
     `scenario            ${SCENARIO}  (target ${RATE} req/s for ${DURATION})`,
     `achieved rate       ${rate.toFixed(1)} req/s`,
-    `dropped_iterations  ${dropped}${dropped > 0 ? '  <-- not enough VUs: real load was lower than the target' : ''}`,
+    `dropped_iterations  ${dropped}${dropped > 0 ? '  <-- all VUs busy (server too slow): real load was lower than the target' : ''}`,
     `failed requests     ${failed.toFixed(2)} %`,
     `duration avg        ${ms(d.avg)}`,
     `duration p50        ${ms(d.med)}`,
